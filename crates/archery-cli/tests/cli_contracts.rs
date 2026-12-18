@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use assert_cmd::Command;
+use image::{Rgb, RgbImage};
 use predicates::prelude::*;
 use std::fs;
 use tempfile::TempDir;
@@ -203,4 +204,77 @@ fn eval_cli_enforces_precision_gate_and_outputs_clean_json() {
         ])
         .assert()
         .code(1);
+}
+
+#[test]
+fn inspect_target_outputs_json_overlays_and_exits_3_on_blank() {
+    let dir = TempDir::new().unwrap();
+
+    // Render a small synthetic WA target PNG
+    let target_path = dir.path().join("synth_target.png");
+    let mut img = RgbImage::from_pixel(480, 480, Rgb([215, 218, 222]));
+    for v in 0..480 {
+        for u in 0..480 {
+            let x = (u as f64 - 240.0) / 180.0;
+            let y = (v as f64 - 240.0) / 180.0;
+            let r = x.hypot(y);
+            let rgb = if r <= 0.20 {
+                [240, 210, 25]
+            } else if r <= 0.40 {
+                [205, 35, 35]
+            } else if r <= 0.60 {
+                [30, 145, 215]
+            } else if r <= 0.80 {
+                [28, 28, 32]
+            } else if r <= 1.00 {
+                [235, 235, 238]
+            } else {
+                [120, 125, 120]
+            };
+            img.put_pixel(u, v, Rgb(rgb));
+        }
+    }
+    img.save(&target_path).unwrap();
+
+    let debug_path = dir.path().join("debug.png");
+    let rect_path = dir.path().join("rectified.png");
+
+    bin()
+        .args([
+            "inspect-target",
+            target_path.to_str().unwrap(),
+            "--debug-image",
+            debug_path.to_str().unwrap(),
+            "--rectified-image",
+            rect_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"inlier_rmse_norm\""))
+        .stderr(predicate::str::is_empty());
+
+    assert!(debug_path.is_file());
+    assert!(rect_path.is_file());
+
+    // Blank image -> TargetDetectionFailed (exit 3)
+    let blank_path = dir.path().join("blank.png");
+    RgbImage::from_pixel(320, 240, Rgb([128, 128, 128]))
+        .save(&blank_path)
+        .unwrap();
+    bin()
+        .args(["inspect-target", blank_path.to_str().unwrap()])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("target detection failed"));
+
+    // Missing file -> exit 2
+    bin()
+        .args([
+            "inspect-target",
+            dir.path().join("nope.png").to_str().unwrap(),
+        ])
+        .assert()
+        .code(2);
 }

@@ -50,4 +50,15 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
+    InspectTarget {
+        image: PathBuf,
+        #[arg(long, default_value_t = 122.0, allow_hyphen_values = true)]
+        target_diameter_cm: f64,
+        #[arg(long)]
+        debug_image: Option<PathBuf>,
+        #[arg(long)]
+        rectified_image: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
 }

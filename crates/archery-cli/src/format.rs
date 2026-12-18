@@ -1,5 +1,6 @@
 use archery_core::{
     DatasetSplit, EvalReport, GroundTruthManifest, ScoringResult, SplitMetrics, TargetFaceKind,
+    TargetGeometryReport,
 };
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -131,6 +132,36 @@ pub fn format_scoring_text(result: &ScoringResult) -> String {
             "Total: {} ({} X, {} 10s)",
             result.summary.confirmed_total, result.summary.x_count, result.summary.ten_count
         );
+    }
+    out
+}
+
+pub fn format_target_geometry_text(report: &TargetGeometryReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Target ({:?}, {}x{} px): center=({:.1}, {:.1}) inliers={} rmse={:.4} p95={:.4} uncertainty={:.4} coverage={:.1}% distorted={}",
+        report.target_face,
+        report.image_width,
+        report.image_height,
+        report.center_px[0],
+        report.center_px[1],
+        report.inlier_count,
+        report.inlier_rmse_norm,
+        report.inlier_p95_norm,
+        report.homography_uncertainty_norm,
+        report.angular_coverage * 100.0,
+        report.severe_target_distortion,
+    );
+    for b in &report.detected_boundaries {
+        let _ = writeln!(
+            out,
+            "  boundary {:<12} (r={:.2}): inliers={:<3} rmse={:.4}",
+            b.boundary, b.radius_norm, b.inlier_count, b.rmse_norm
+        );
+    }
+    for w in &report.warnings {
+        let _ = writeln!(out, "  warning: {w}");
     }
     out
 }

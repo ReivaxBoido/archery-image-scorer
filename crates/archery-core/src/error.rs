@@ -23,6 +23,12 @@ pub enum ScorerError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("image decode/encode error: {0}")]
+    ImageDecode(String),
+
+    #[error("target detection failed: {0}")]
+    TargetDetectionFailed(String),
+
     #[error("image scoring pipeline is not yet implemented (scheduled for Specs 002-003)")]
     VisionPipelineNotImplemented,
 }

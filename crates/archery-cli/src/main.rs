@@ -8,13 +8,17 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use archery_core::{
-    evaluate_predictions, validate_manifest, PredictionSet, ScorerError, ScoringConfig,
-    TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
+    detect_target_geometry, evaluate_predictions, render_rectified_target,
+    render_target_debug_overlay, validate_manifest, PredictionSet, ScorerError, ScoringConfig,
+    TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
 };
 use clap::Parser;
+use image::ImageReader;
 
 use cli::{Cli, Commands, OutputFormat};
-use format::{format_eval_text, format_manifest_text, summarize_manifest};
+use format::{
+    format_eval_text, format_manifest_text, format_target_geometry_text, summarize_manifest,
+};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -35,14 +39,15 @@ struct CliExit {
 impl From<ScorerError> for CliExit {
     fn from(err: ScorerError) -> Self {
         let code = match &err {
-            ScorerError::VisionPipelineNotImplemented => 3,
+            ScorerError::VisionPipelineNotImplemented | ScorerError::TargetDetectionFailed(_) => 3,
             ScorerError::InvalidShaftDiameter(_)
             | ScorerError::InvalidTargetDiameter(_)
             | ScorerError::InvalidConfidenceThreshold(_)
             | ScorerError::InvalidObservation(_)
             | ScorerError::ManifestValidation(_)
             | ScorerError::Io(_)
-            | ScorerError::Json(_) => 2,
+            | ScorerError::Json(_)
+            | ScorerError::ImageDecode(_) => 2,
         };
         Self {
             code,
@@ -158,7 +163,74 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                 })
             }
         }
+        Commands::InspectTarget {
+            image,
+            target_diameter_cm,
+            debug_image,
+            rectified_image,
+            format,
+        } => {
+            let face = TargetFaceSpec::wa_10_ring_full(target_diameter_cm)?;
+
+            if !image.is_file() {
+                return Err(CliExit {
+                    code: 2,
+                    message: format!("input image not found: {}", image.display()),
+                });
+            }
+
+            validate_output_parent(debug_image.as_deref())?;
+            validate_output_parent(rectified_image.as_deref())?;
+
+            let reader = ImageReader::open(&image)
+                .map_err(|e| CliExit::from(ScorerError::Io(e)))?
+                .with_guessed_format()
+                .map_err(|e| CliExit::from(ScorerError::Io(e)))?;
+            let rgb = reader
+                .decode()
+                .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?
+                .into_rgb8();
+
+            let report = detect_target_geometry(&rgb, &face, &TargetDetectConfig::default())?;
+
+            if let Some(debug_path) = debug_image {
+                let overlay = render_target_debug_overlay(&rgb, &report.homography, &face);
+                overlay
+                    .save(&debug_path)
+                    .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+            }
+
+            if let Some(rect_path) = rectified_image {
+                let rect = render_rectified_target(&rgb, &report.homography, &face, true);
+                rect.save(&rect_path)
+                    .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+            }
+
+            match format {
+                OutputFormat::Text => print!("{}", format_target_geometry_text(&report)),
+                OutputFormat::Json => {
+                    let json = serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
+                    println!("{json}");
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn validate_output_parent(path: Option<&Path>) -> Result<(), CliExit> {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            if !parent.is_dir() {
+                return Err(CliExit {
+                    code: 2,
+                    message: format!("output directory does not exist: {}", parent.display()),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_predictions(path: &Path) -> Result<PredictionSet, CliExit> {
