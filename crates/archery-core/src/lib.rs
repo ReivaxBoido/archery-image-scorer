@@ -1,21 +1,27 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod arrow_detect;
 pub mod error;
 pub mod eval;
 pub mod geometry;
 pub mod overlay;
+pub mod pipeline;
 pub mod schema;
 pub mod scoring;
 pub mod target_detect;
 pub mod target_face;
 
+pub use arrow_detect::{ArrowDetectConfig, ArrowDetector, ClassicalArrowDetector, DetectedArrow};
 pub use error::ScorerError;
 pub use eval::{
     evaluate_predictions, load_manifest, validate_manifest, DatasetSplit, EvalReport,
     GroundTruthImage, GroundTruthManifest, PredictionSet, SplitMetrics,
 };
 pub use geometry::{rectify_image, Homography};
-pub use overlay::{render_rectified_target, render_target_debug_overlay};
+pub use overlay::{
+    render_rectified_target, render_scored_debug_overlay, render_target_debug_overlay,
+};
+pub use pipeline::{score_batch, score_image, ScoredImageArtifacts};
 pub use schema::{
     AbstainReason, ArrowResult, ScoreLabel, ScoreSummary, ScoringMode, ScoringResult,
     SCHEMA_VERSION,

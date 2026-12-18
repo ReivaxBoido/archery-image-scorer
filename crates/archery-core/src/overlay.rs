@@ -1,6 +1,8 @@
 use image::{Rgb, RgbImage};
 
 use crate::geometry::{rectify_image, Homography};
+use crate::pipeline::ScoredImageArtifacts;
+use crate::schema::ScoreLabel;
 use crate::target_detect::{CANONICAL_RECTIFIED_SIZE, CANONICAL_RING1_RADIUS_PX};
 use crate::target_face::TargetFaceSpec;
 
@@ -14,16 +16,16 @@ pub fn render_target_debug_overlay(
 
     for zone in &face.zones {
         let color = if zone.is_x {
-            Rgb([0, 255, 255]) // Cyan for X-ring
+            Rgb([0, 255, 255])
         } else if (zone.outer_radius_norm - 0.20).abs() < 1e-6
             || (zone.outer_radius_norm - 0.40).abs() < 1e-6
             || (zone.outer_radius_norm - 0.60).abs() < 1e-6
             || (zone.outer_radius_norm - 0.80).abs() < 1e-6
             || (zone.outer_radius_norm - 1.00).abs() < 1e-6
         {
-            Rgb([0, 255, 110]) // Bright green for major color boundaries
+            Rgb([0, 255, 110])
         } else {
-            Rgb([255, 0, 210]) // Magenta for inner subdivisions
+            Rgb([255, 0, 210])
         };
 
         draw_projected_ring(&mut canvas, homography, zone.outer_radius_norm, color);
@@ -51,20 +53,169 @@ pub fn render_rectified_target(
     );
 
     if draw_rings {
-        let center = f64::from(CANONICAL_RECTIFIED_SIZE) / 2.0;
-        for zone in &face.zones {
-            let radius_px = zone.outer_radius_norm * CANONICAL_RING1_RADIUS_PX;
-            let color = if zone.is_x {
-                Rgb([0, 255, 255])
-            } else {
-                Rgb([0, 240, 100])
-            };
-            draw_canonical_circle(&mut canvas, center, center, radius_px, color);
-        }
-        draw_crosshair(&mut canvas, center, center, 12, Rgb([0, 255, 255]));
+        draw_canonical_rings(&mut canvas, face);
     }
 
     canvas
+}
+
+/// Renders an annotated `1024x1024` scored debug overlay showing WA rings, detected shafts,
+/// entry-point reticles, `#id:score` labels, and highlighted `?` uncertainty badges.
+pub fn render_scored_debug_overlay(
+    artifacts: &ScoredImageArtifacts,
+    face: &TargetFaceSpec,
+) -> RgbImage {
+    let mut canvas = artifacts.rectified.clone();
+    draw_canonical_rings(&mut canvas, face);
+
+    for det in &artifacts.detected_arrows {
+        draw_line(
+            &mut canvas,
+            det.entry_px_rectified[0],
+            det.entry_px_rectified[1],
+            det.tail_px_rectified[0],
+            det.tail_px_rectified[1],
+            Rgb([0, 220, 255]),
+        );
+        draw_crosshair(
+            &mut canvas,
+            det.tail_px_rectified[0],
+            det.tail_px_rectified[1],
+            4,
+            Rgb([255, 70, 220]),
+        );
+    }
+
+    let center = f64::from(CANONICAL_RECTIFIED_SIZE) / 2.0;
+    for arrow in &artifacts.result.arrows {
+        let Some([nx, ny]) = arrow.target_plane_xy else {
+            continue;
+        };
+        let px = center + nx * CANONICAL_RING1_RADIUS_PX;
+        let py = center + ny * CANONICAL_RING1_RADIUS_PX;
+        let is_uncertain = arrow.score == ScoreLabel::Uncertain;
+
+        let badge_color = if is_uncertain {
+            Rgb([255, 175, 0]) // High-visibility amber for '?'
+        } else {
+            Rgb([60, 255, 90]) // Crisp lime for confirmed calls
+        };
+
+        draw_canonical_circle(&mut canvas, px, py, 6.0, badge_color);
+        if is_uncertain {
+            draw_canonical_circle(&mut canvas, px, py, 9.0, Rgb([255, 45, 45]));
+        }
+        draw_crosshair(&mut canvas, px, py, 5, badge_color);
+
+        let label = format!("#{}:{}", arrow.id, arrow.score.as_str());
+        let lx = (px as i32 + 10).clamp(4, CANONICAL_RECTIFIED_SIZE as i32 - 80);
+        let ly = (py as i32 - 14).clamp(4, CANONICAL_RECTIFIED_SIZE as i32 - 20);
+        draw_text_badge(&mut canvas, lx, ly, &label, badge_color);
+    }
+
+    // Summary header badge in top-left corner
+    let summary_text = if artifacts.result.summary.uncertain_count > 0 {
+        format!(
+            "TOT {} ({}-{}) ?:{}",
+            artifacts.result.summary.confirmed_total,
+            artifacts.result.summary.min_possible_total,
+            artifacts.result.summary.max_possible_total,
+            artifacts.result.summary.uncertain_count
+        )
+    } else {
+        format!(
+            "TOT {} X:{} 10:{}",
+            artifacts.result.summary.confirmed_total,
+            artifacts.result.summary.x_count,
+            artifacts.result.summary.ten_count
+        )
+    };
+    draw_text_badge(&mut canvas, 12, 12, &summary_text, Rgb([255, 255, 255]));
+
+    canvas
+}
+
+fn draw_canonical_rings(canvas: &mut RgbImage, face: &TargetFaceSpec) {
+    let center = f64::from(CANONICAL_RECTIFIED_SIZE) / 2.0;
+    for zone in &face.zones {
+        let radius_px = zone.outer_radius_norm * CANONICAL_RING1_RADIUS_PX;
+        let color = if zone.is_x {
+            Rgb([0, 255, 255])
+        } else {
+            Rgb([0, 240, 100])
+        };
+        draw_canonical_circle(canvas, center, center, radius_px, color);
+    }
+    draw_crosshair(canvas, center, center, 12, Rgb([0, 255, 255]));
+}
+
+fn draw_text_badge(canvas: &mut RgbImage, x: i32, y: i32, text: &str, fg: Rgb<u8>) {
+    let scale = 2i32;
+    let char_w = 5 * scale + scale;
+    let bg_w = (text.len() as i32) * char_w + 6;
+    let bg_h = 7 * scale + 6;
+    let w = canvas.width() as i32;
+    let h = canvas.height() as i32;
+
+    for dy in 0..bg_h {
+        let py = y + dy;
+        if py < 0 || py >= h {
+            continue;
+        }
+        for dx in 0..bg_w {
+            let px = x + dx;
+            if px >= 0 && px < w {
+                canvas.put_pixel(px as u32, py as u32, Rgb([18, 18, 22]));
+            }
+        }
+    }
+
+    for (i, ch) in text.chars().enumerate() {
+        let gx = x + 3 + (i as i32) * char_w;
+        let gy = y + 3;
+        let bitmap = glyph_5x7(ch);
+        for (row, bits) in bitmap.iter().enumerate() {
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = gx + col * scale + sx;
+                            let py = gy + (row as i32) * scale + sy;
+                            if px >= 0 && px < w && py >= 0 && py < h {
+                                canvas.put_pixel(px as u32, py as u32, fg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'X' | 'x' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'M' | 'm' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'T' | 't' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'O' | 'o' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        _ => [0x00; 7],
+    }
 }
 
 fn draw_projected_ring(
@@ -87,7 +238,7 @@ fn draw_projected_ring(
 }
 
 fn draw_canonical_circle(canvas: &mut RgbImage, cx: f64, cy: f64, radius_px: f64, color: Rgb<u8>) {
-    let segments = 360usize;
+    let segments = 180usize;
     let mut prev = [cx + radius_px, cy];
     for i in 1..=segments {
         let theta = (i as f64 / segments as f64) * std::f64::consts::TAU;

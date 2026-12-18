@@ -7,6 +7,13 @@ pub enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SplitFilter {
+    All,
+    DevValidation,
+    EvalHoldout,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "archery-image-scorer")]
 #[command(about = "Offline, precision-first archery target face scorer")]
@@ -58,6 +65,22 @@ pub enum Commands {
         debug_image: Option<PathBuf>,
         #[arg(long)]
         rectified_image: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    EvalDataset {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, value_enum, default_value_t = SplitFilter::All)]
+        split: SplitFilter,
+        #[arg(long)]
+        expected_arrows_from_manifest: bool,
+        #[arg(long, default_value_t = 5.5, allow_hyphen_values = true)]
+        shaft_diameter_mm: f64,
+        #[arg(long)]
+        debug_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.99)]
+        min_precision: f64,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },

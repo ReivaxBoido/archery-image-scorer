@@ -31,4 +31,7 @@ pub enum ScorerError {
 
     #[error("image scoring pipeline is not yet implemented (scheduled for Specs 002-003)")]
     VisionPipelineNotImplemented,
+
+    #[error("multi-angle fusion is not yet implemented (scheduled for Spec 004)")]
+    MultiAngleNotImplemented,
 }

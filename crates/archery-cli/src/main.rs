@@ -9,15 +9,17 @@ use std::process::ExitCode;
 
 use archery_core::{
     detect_target_geometry, evaluate_predictions, render_rectified_target,
-    render_target_debug_overlay, validate_manifest, PredictionSet, ScorerError, ScoringConfig,
-    TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
+    render_scored_debug_overlay, render_target_debug_overlay, score_image, validate_manifest,
+    ArrowDetectConfig, ClassicalArrowDetector, DatasetSplit, PredictionSet, ScorerError,
+    ScoringConfig, ScoringMode, TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
 };
 use clap::Parser;
-use image::ImageReader;
+use image::{ImageReader, RgbImage};
 
-use cli::{Cli, Commands, OutputFormat};
+use cli::{Cli, Commands, OutputFormat, SplitFilter};
 use format::{
-    format_eval_text, format_manifest_text, format_target_geometry_text, summarize_manifest,
+    format_eval_text, format_manifest_text, format_scoring_text, format_target_geometry_text,
+    summarize_manifest,
 };
 
 fn main() -> ExitCode {
@@ -39,7 +41,9 @@ struct CliExit {
 impl From<ScorerError> for CliExit {
     fn from(err: ScorerError) -> Self {
         let code = match &err {
-            ScorerError::VisionPipelineNotImplemented | ScorerError::TargetDetectionFailed(_) => 3,
+            ScorerError::VisionPipelineNotImplemented
+            | ScorerError::TargetDetectionFailed(_)
+            | ScorerError::MultiAngleNotImplemented => 3,
             ScorerError::InvalidShaftDiameter(_)
             | ScorerError::InvalidTargetDiameter(_)
             | ScorerError::InvalidConfidenceThreshold(_)
@@ -65,7 +69,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             shaft_diameter_mm,
             target_face,
             target_diameter_cm,
-            format: _,
+            format,
             debug_image,
         } => {
             let config = ScoringConfig {
@@ -84,14 +88,26 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                 });
             }
 
-            let _face = TargetFaceSpec::wa_10_ring_full(target_diameter_cm)?;
+            let face = TargetFaceSpec::wa_10_ring_full(target_diameter_cm)?;
 
-            if multi_angle && images.len() < 2 {
+            if multi_angle {
+                if images.len() < 2 {
+                    return Err(CliExit {
+                        code: 2,
+                        message: "--multi-angle requires at least 2 input images".to_string(),
+                    });
+                }
+                return Err(ScorerError::MultiAngleNotImplemented.into());
+            }
+
+            if debug_image.is_some() && images.len() > 1 {
                 return Err(CliExit {
                     code: 2,
-                    message: "--multi-angle requires at least 2 input images".to_string(),
+                    message: "--debug-image is only supported for single-image scoring".to_string(),
                 });
             }
+
+            validate_output_parent(debug_image.as_deref())?;
 
             for img in &images {
                 if !img.is_file() {
@@ -102,21 +118,81 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                 }
             }
 
-            if let Some(debug_path) = debug_image {
-                if let Some(parent) = debug_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    if !parent.is_dir() {
-                        return Err(CliExit {
-                            code: 2,
-                            message: format!(
-                                "debug image output directory does not exist: {}",
-                                parent.display()
-                            ),
-                        });
+            let target_cfg = TargetDetectConfig::default();
+            let arrow_cfg = ArrowDetectConfig::default();
+            let detector = ClassicalArrowDetector;
+
+            if images.len() == 1 {
+                let path = &images[0];
+                let rgb = decode_rgb_image(path)?;
+                let artifacts = score_image(
+                    &rgb,
+                    &face,
+                    &config,
+                    &target_cfg,
+                    &arrow_cfg,
+                    &detector,
+                    ScoringMode::Single,
+                    vec![path.display().to_string()],
+                )?;
+
+                if let Some(debug_path) = debug_image {
+                    let overlay = render_scored_debug_overlay(&artifacts, &face);
+                    overlay
+                        .save(&debug_path)
+                        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                }
+
+                for w in &artifacts.result.warnings {
+                    eprintln!("warning: {w}");
+                }
+
+                match format {
+                    OutputFormat::Text => print!("{}", format_scoring_text(&artifacts.result)),
+                    OutputFormat::Json => {
+                        let json = serde_json::to_string_pretty(&artifacts.result)
+                            .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
+                        println!("{json}");
                     }
                 }
-            }
+                Ok(())
+            } else {
+                let mut results = Vec::with_capacity(images.len());
+                for path in &images {
+                    let rgb = decode_rgb_image(path)?;
+                    let artifacts = score_image(
+                        &rgb,
+                        &face,
+                        &config,
+                        &target_cfg,
+                        &arrow_cfg,
+                        &detector,
+                        ScoringMode::Batch,
+                        vec![path.display().to_string()],
+                    )?;
+                    for w in &artifacts.result.warnings {
+                        eprintln!("warning ({}): {w}", path.display());
+                    }
+                    results.push(artifacts.result);
+                }
 
-            Err(ScorerError::VisionPipelineNotImplemented.into())
+                match format {
+                    OutputFormat::Text => {
+                        for res in &results {
+                            if let Some(src) = res.source_images.first() {
+                                println!("=== {src} ===");
+                            }
+                            print!("{}", format_scoring_text(res));
+                        }
+                    }
+                    OutputFormat::Json => {
+                        let json = serde_json::to_string_pretty(&PredictionSet { results })
+                            .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
+                        println!("{json}");
+                    }
+                }
+                Ok(())
+            }
         }
         Commands::ValidateManifest { manifest, format } => {
             let loaded = validate_manifest(&manifest)?;
@@ -182,14 +258,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             validate_output_parent(debug_image.as_deref())?;
             validate_output_parent(rectified_image.as_deref())?;
 
-            let reader = ImageReader::open(&image)
-                .map_err(|e| CliExit::from(ScorerError::Io(e)))?
-                .with_guessed_format()
-                .map_err(|e| CliExit::from(ScorerError::Io(e)))?;
-            let rgb = reader
-                .decode()
-                .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?
-                .into_rgb8();
+            let rgb = decode_rgb_image(&image)?;
 
             let report = detect_target_geometry(&rgb, &face, &TargetDetectConfig::default())?;
 
@@ -216,7 +285,114 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             }
             Ok(())
         }
+        Commands::EvalDataset {
+            manifest,
+            split,
+            expected_arrows_from_manifest,
+            shaft_diameter_mm,
+            debug_dir,
+            min_precision,
+            format,
+        } => {
+            let gt = validate_manifest(&manifest)?;
+            let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+            let face = TargetFaceSpec::wa_10_ring_full(gt.target_diameter_cm)?;
+
+            let base_cfg = ScoringConfig {
+                shaft_diameter_mm,
+                min_confidence: DEFAULT_MIN_CONFIDENCE,
+                expected_arrows: None,
+            };
+            base_cfg.validate()?;
+
+            if let Some(dir) = &debug_dir {
+                fs::create_dir_all(dir).map_err(|e| CliExit::from(ScorerError::Io(e)))?;
+            }
+
+            let target_cfg = TargetDetectConfig::default();
+            let arrow_cfg = ArrowDetectConfig::default();
+            let detector = ClassicalArrowDetector;
+
+            let mut results = Vec::new();
+            for img_meta in &gt.images {
+                let keep = match split {
+                    SplitFilter::All => true,
+                    SplitFilter::DevValidation => img_meta.split == DatasetSplit::DevValidation,
+                    SplitFilter::EvalHoldout => img_meta.split == DatasetSplit::EvalHoldout,
+                };
+                if !keep {
+                    continue;
+                }
+
+                let img_path = base_dir.join(&img_meta.filename);
+                let rgb = decode_rgb_image(&img_path)?;
+                let mut img_cfg = base_cfg.clone();
+                if expected_arrows_from_manifest {
+                    img_cfg.expected_arrows = Some(img_meta.arrow_count);
+                }
+
+                let artifacts = score_image(
+                    &rgb,
+                    &face,
+                    &img_cfg,
+                    &target_cfg,
+                    &arrow_cfg,
+                    &detector,
+                    ScoringMode::Batch,
+                    vec![img_meta.filename.clone()],
+                )?;
+
+                if let Some(dir) = &debug_dir {
+                    let stem = Path::new(&img_meta.filename)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    let out_path = dir.join(format!("{stem}_scored.png"));
+                    let overlay = render_scored_debug_overlay(&artifacts, &face);
+                    overlay
+                        .save(&out_path)
+                        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                }
+
+                results.push(artifacts.result);
+            }
+
+            let report = evaluate_predictions(&gt, &results, min_precision)?;
+            match format {
+                OutputFormat::Text => print!("{}", format_eval_text(&report)),
+                OutputFormat::Json => {
+                    let json = serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
+                    println!("{json}");
+                }
+            }
+
+            if report.passed {
+                Ok(())
+            } else {
+                Err(CliExit {
+                    code: 1,
+                    message: format!(
+                        "evaluation gate failed: precision {:.2}% < required {:.2}%",
+                        report.overall.non_uncertain_precision * 100.0,
+                        report.min_precision_threshold * 100.0
+                    ),
+                })
+            }
+        }
     }
+}
+
+fn decode_rgb_image(path: &Path) -> Result<RgbImage, CliExit> {
+    let reader = ImageReader::open(path)
+        .map_err(|e| CliExit::from(ScorerError::Io(e)))?
+        .with_guessed_format()
+        .map_err(|e| CliExit::from(ScorerError::Io(e)))?;
+    let rgb = reader
+        .decode()
+        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?
+        .into_rgb8();
+    Ok(rgb)
 }
 
 fn validate_output_parent(path: Option<&Path>) -> Result<(), CliExit> {
