@@ -340,3 +340,351 @@ fn abstains_rather_than_misscoring_outer_white_on_black_ring_entry() {
         );
     }
 }
+
+#[derive(Clone, Copy)]
+struct CustomSynthArrow {
+    entry_xy: [f64; 2],
+    tail_xy: [f64; 2],
+    shaft_rgb: [u8; 3],
+    vane_rgb: Option<[u8; 3]>,
+    nock_rgb: Option<[u8; 3]>,
+    glare_t_range: Option<(f64, f64, [u8; 3])>,
+}
+
+fn render_custom_target(arrows: &[CustomSynthArrow], hole_centers: &[[f64; 2]]) -> RgbImage {
+    let w = 720u32;
+    let h = 960u32;
+    let target_pts = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let image_pts: Vec<[f64; 2]> = target_pts
+        .iter()
+        .map(|&[x, y]| {
+            let denom = 1.0 + 0.06 * x - 0.04 * y;
+            [
+                360.0 + (260.0 * x + 12.0 * y) / denom,
+                480.0 + (270.0 * y) / denom,
+            ]
+        })
+        .collect();
+    let gt = Homography::from_correspondences(&target_pts, &image_pts).unwrap();
+
+    let mut img = RgbImage::from_pixel(w, h, Rgb([110, 125, 110]));
+    for v in 0..h {
+        for u in 0..w {
+            let Some([x, y]) = gt.image_to_target([u as f64, v as f64]) else {
+                continue;
+            };
+            if x.abs() > 1.15 || y.abs() > 1.15 {
+                continue;
+            }
+            let r = x.hypot(y);
+            let mut rgb = color_for_radius(r);
+
+            for ring_r in [
+                0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00,
+            ] {
+                if (r - ring_r).abs() < 0.004 {
+                    rgb = [45, 45, 48];
+                }
+            }
+
+            for &[hx, hy] in hole_centers {
+                if (x - hx).hypot(y - hy) < 0.011 {
+                    rgb = [25, 22, 18];
+                }
+            }
+
+            for a in arrows {
+                let (d, t) = dist_to_segment(
+                    x,
+                    y,
+                    a.entry_xy[0],
+                    a.entry_xy[1],
+                    a.tail_xy[0],
+                    a.tail_xy[1],
+                );
+                if d < 0.0095 {
+                    rgb = a.shaft_rgb;
+                    if let Some((t0, t1, glare_rgb)) = a.glare_t_range {
+                        if (t0..=t1).contains(&t) {
+                            rgb = glare_rgb;
+                        }
+                    }
+                }
+                if let Some(vane) = a.vane_rgb {
+                    if (0.76..=0.93).contains(&t) && (0.0095..0.028).contains(&d) {
+                        rgb = vane;
+                    }
+                }
+                if let Some(nock) = a.nock_rgb {
+                    let dn = (x - a.tail_xy[0]).hypot(y - a.tail_xy[1]);
+                    if dn < 0.020 {
+                        rgb = nock;
+                    }
+                }
+            }
+
+            img.put_pixel(u, v, Rgb(rgb));
+        }
+    }
+
+    img
+}
+
+#[test]
+fn abstains_or_traces_past_specular_glare_on_shaft_crossing_ring_boundary() {
+    // Reproduces ext_06 #1:6 failure mode: shaft enters red 7 at [-0.25, -0.25] (r ~= 0.354),
+    // exits outer white [-0.85, -0.50], and has a bright reddish glare band right across r ~= 0.38..0.46.
+    // Must NEVER emit a wrong confirmed ScoreLabel::Six.
+    let arrows = [CustomSynthArrow {
+        entry_xy: [-0.25, -0.25],
+        tail_xy: [-0.96, -0.58],
+        shaft_rgb: [22, 22, 25],
+        vane_rgb: None,
+        nock_rgb: None,
+        glare_t_range: Some((0.00, 0.18, [175, 90, 90])),
+    }];
+    let img = render_custom_target(&arrows, &[]);
+    let face = TargetFaceSpec::wa_10_ring_full(60.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["glare_7_6.png".into()],
+    )
+    .unwrap();
+
+    for arrow in &artifacts.result.arrows {
+        assert!(
+            matches!(arrow.score, ScoreLabel::Seven | ScoreLabel::Uncertain),
+            "expected Seven or Uncertain past glare band, got {:?} (reason {:?}, xy {:?})",
+            arrow.score,
+            arrow.abstain_reason,
+            arrow.target_plane_xy
+        );
+    }
+}
+
+#[test]
+fn scores_arrows_with_non_orange_neon_green_and_pink_fletchings() {
+    let arrows = [
+        CustomSynthArrow {
+            entry_xy: [0.02, 0.01],
+            tail_xy: [-0.36, -0.14],
+            shaft_rgb: [24, 24, 28],
+            vane_rgb: Some([245, 50, 175]),
+            nock_rgb: Some([50, 245, 50]),
+            glare_t_range: None,
+        },
+        CustomSynthArrow {
+            entry_xy: [0.18, 0.30],
+            tail_xy: [0.50, 0.56],
+            shaft_rgb: [24, 24, 28],
+            vane_rgb: Some([240, 240, 45]),
+            nock_rgb: Some([50, 245, 50]),
+            glare_t_range: None,
+        },
+    ];
+    let img = render_custom_target(&arrows, &[]);
+    let face = TargetFaceSpec::wa_10_ring_full(122.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["neon_fletching.png".into()],
+    )
+    .unwrap();
+
+    let scores: Vec<ScoreLabel> = artifacts.result.arrows.iter().map(|a| a.score).collect();
+    assert_eq!(
+        scores,
+        vec![ScoreLabel::X, ScoreLabel::Seven],
+        "arrows={:?}",
+        artifacts.result.arrows
+    );
+}
+
+#[test]
+fn detects_chromatic_brown_gold_shafts_with_colored_vanes() {
+    let arrows = [
+        CustomSynthArrow {
+            entry_xy: [-0.14, 0.04],
+            tail_xy: [-0.52, 0.34],
+            shaft_rgb: [145, 110, 48],
+            vane_rgb: Some([60, 220, 75]),
+            nock_rgb: Some([235, 235, 55]),
+            glare_t_range: None,
+        },
+        CustomSynthArrow {
+            entry_xy: [0.18, -0.18],
+            tail_xy: [0.56, -0.42],
+            shaft_rgb: [145, 110, 48],
+            vane_rgb: Some([60, 220, 75]),
+            nock_rgb: Some([235, 235, 55]),
+            glare_t_range: None,
+        },
+    ];
+    let img = render_custom_target(&arrows, &[]);
+    let face = TargetFaceSpec::wa_10_ring_full(122.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["brown_shafts.png".into()],
+    )
+    .unwrap();
+
+    assert!(
+        !artifacts.result.arrows.is_empty(),
+        "expected chromatic brown/gold shafts to be detected"
+    );
+    for arrow in &artifacts.result.arrows {
+        assert!(
+            matches!(
+                arrow.score,
+                ScoreLabel::Nine | ScoreLabel::Eight | ScoreLabel::Uncertain
+            ),
+            "unexpected confirmed score {:?} on brown/gold shafts (xy {:?})",
+            arrow.score,
+            arrow.target_plane_xy
+        );
+    }
+    assert!(
+        artifacts.result.summary.confirmed_count >= 1,
+        "expected at least one confirmed score on clear chromatic shafts, got {:?}",
+        artifacts.result.arrows
+    );
+}
+
+#[test]
+fn rejects_worn_hole_clusters_without_arrows() {
+    // 14 small worn puncture clusters across gold, red, blue, and white with zero arrows
+    let holes = [
+        [-0.08, -0.05],
+        [-0.05, -0.04],
+        [-0.02, -0.03],
+        [0.04, 0.06],
+        [0.07, 0.08],
+        [0.24, 0.12],
+        [0.27, 0.13],
+        [0.30, 0.14],
+        [-0.36, 0.25],
+        [-0.33, 0.27],
+        [-0.48, -0.22],
+        [-0.45, -0.20],
+        [0.44, -0.44],
+        [0.86, 0.18],
+    ];
+    let img = render_custom_target(&[], &holes);
+    let face = TargetFaceSpec::wa_10_ring_full(122.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["holes_only.png".into()],
+    )
+    .unwrap();
+
+    assert_eq!(artifacts.result.summary.confirmed_count, 0);
+    assert!(
+        artifacts.result.arrows.is_empty(),
+        "expected zero arrow detections on worn-hole-only target, got {:?}",
+        artifacts.result.arrows
+    );
+}
+
+#[test]
+fn never_confirms_backwards_outward_exiting_tail_as_outer_ring_score() {
+    // Arrow enters Gold 10 at [0.02, -0.07] with tail exiting past ring 1 into outer White [-0.95, 0.24].
+    // White vanes/nock on white background + punctures around gold must never flip polarity to confirm 1 or 2.
+    let arrows = [CustomSynthArrow {
+        entry_xy: [0.02, -0.07],
+        tail_xy: [-0.95, 0.24],
+        shaft_rgb: [24, 24, 28],
+        vane_rgb: Some([238, 238, 240]),
+        nock_rgb: Some([238, 238, 240]),
+        glare_t_range: None,
+    }];
+    let punctures = [[0.05, -0.04], [-0.03, -0.08], [0.08, 0.03], [-0.06, 0.04]];
+    let img = render_custom_target(&arrows, &punctures);
+    let face = TargetFaceSpec::wa_10_ring_full(60.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["outward_exit_guard.png".into()],
+    )
+    .unwrap();
+
+    for arrow in &artifacts.result.arrows {
+        assert!(
+            matches!(
+                arrow.score,
+                ScoreLabel::Ten | ScoreLabel::X | ScoreLabel::Uncertain
+            ),
+            "unexpected backwards-flipped or wrong score {:?} (reason {:?}, xy {:?})",
+            arrow.score,
+            arrow.abstain_reason,
+            arrow.target_plane_xy
+        );
+    }
+}
+
+#[test]
+fn traces_or_abstains_on_warm_brown_shaft_entering_gold_x() {
+    // Warm dark-brown shaft entering X ([0.01, 0.01]) from tail in red/blue ([-0.45, 0.35]).
+    // Must either trace into X/10 or abstain as Uncertain — never confirm a truncated Nine.
+    let arrows = [CustomSynthArrow {
+        entry_xy: [0.01, 0.01],
+        tail_xy: [-0.45, 0.35],
+        shaft_rgb: [105, 82, 32],
+        vane_rgb: Some([230, 230, 55]),
+        nock_rgb: Some([60, 235, 70]),
+        glare_t_range: None,
+    }];
+    let img = render_custom_target(&arrows, &[]);
+    let face = TargetFaceSpec::wa_10_ring_full(60.0).unwrap();
+    let artifacts = score_image(
+        &img,
+        &face,
+        &ScoringConfig::default(),
+        &TargetDetectConfig::default(),
+        &ArrowDetectConfig::default(),
+        &ClassicalArrowDetector,
+        ScoringMode::Single,
+        vec!["warm_brown_x.png".into()],
+    )
+    .unwrap();
+
+    for arrow in &artifacts.result.arrows {
+        assert!(
+            matches!(
+                arrow.score,
+                ScoreLabel::X | ScoreLabel::Ten | ScoreLabel::Uncertain
+            ),
+            "expected X, Ten, or Uncertain on warm brown shaft, got {:?} (reason {:?}, xy {:?})",
+            arrow.score,
+            arrow.abstain_reason,
+            arrow.target_plane_xy
+        );
+    }
+}
