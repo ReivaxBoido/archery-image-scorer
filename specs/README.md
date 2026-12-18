@@ -18,6 +18,7 @@ All production code in `archery-image-scorer` is governed by **Spec-Driven Devel
 | ID | Feature | Branch | Status | Links |
 | :--- | :--- | :--- | :--- | :--- |
 | `001` | Workspace, Core Scoring Engine, and Golden Dataset Harness | `001-workspace-and-golden-dataset` | `Implemented` | [`spec.md`](./001-workspace-and-golden-dataset/spec.md), [`plan.md`](./001-workspace-and-golden-dataset/plan.md), [`tasks.md`](./001-workspace-and-golden-dataset/tasks.md) |
+| `002` | World Archery Target Geometry & Homography Rectification | `002-wa-target-geometry-and-rectification` | `Implemented` | [`spec.md`](./002-wa-target-geometry-and-rectification/spec.md), [`plan.md`](./002-wa-target-geometry-and-rectification/plan.md), [`tasks.md`](./002-wa-target-geometry-and-rectification/tasks.md) |
 
 ---
 
