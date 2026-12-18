@@ -580,3 +580,89 @@ fn inspect_target_outputs_json_overlays_and_exits_3_on_blank() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn score_and_eval_dataset_validate_onnx_detector_flags() {
+    let dir = TempDir::new().unwrap();
+    let target_path = dir.path().join("target.png");
+    save_synth_target_with_one_arrow(&target_path);
+
+    let dummy_onnx = dir.path().join("dummy.onnx");
+    fs::write(&dummy_onnx, b"dummy onnx payload").unwrap();
+
+    let manifest_path = dir.path().join("manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+  "schema_version": "1.0.0",
+  "created_date": "2026-12-18",
+  "target_face": "wa_10_ring_full",
+  "target_diameter_cm": 122,
+  "images": [
+    {
+      "filename": "target.png",
+      "end_label": "end_1",
+      "chronological_order": 1,
+      "split": "dev_validation",
+      "arrow_count": 1,
+      "scores": ["9"],
+      "total": 9,
+      "x_count": 0,
+      "ten_count": 0
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // Missing --onnx-model with --detector onnx -> exit 2
+    bin()
+        .args(["score", target_path.to_str().unwrap(), "--detector", "onnx"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--onnx-model"));
+
+    // Missing checksum and missing sidecar -> exit 2
+    bin()
+        .args([
+            "score",
+            target_path.to_str().unwrap(),
+            "--detector",
+            "onnx",
+            "--onnx-model",
+            dummy_onnx.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("sha256"));
+
+    // Wrong checksum with --detector hybrid -> exit 2 (ModelChecksumMismatch)
+    let wrong_sha = "0".repeat(64);
+    bin()
+        .args([
+            "score",
+            target_path.to_str().unwrap(),
+            "--detector",
+            "hybrid",
+            "--onnx-model",
+            dummy_onnx.to_str().unwrap(),
+            "--onnx-sha256",
+            &wrong_sha,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("checksum mismatch"));
+
+    // eval-dataset --detector onnx without --onnx-model -> exit 2
+    bin()
+        .args([
+            "eval-dataset",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--detector",
+            "onnx",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--onnx-model"));
+}

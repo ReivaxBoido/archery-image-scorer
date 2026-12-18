@@ -8,16 +8,18 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use archery_core::{
-    detect_target_geometry, evaluate_predictions, render_multi_angle_debug_overlay,
-    render_rectified_target, render_scored_debug_overlay, render_target_debug_overlay, score_batch,
-    score_image, score_multi_angle, validate_manifest, ArrowDetectConfig, ClassicalArrowDetector,
-    DatasetSplit, MultiAngleConfig, PredictionSet, ScorerError, ScoringConfig, ScoringMode,
-    TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
+    detect_target_geometry, evaluate_predictions, read_sidecar_sha256,
+    render_multi_angle_debug_overlay, render_rectified_target, render_scored_debug_overlay,
+    render_target_debug_overlay, score_batch, score_image, score_multi_angle, validate_manifest,
+    ArrowDetectConfig, ArrowDetector, ClassicalArrowDetector, DatasetSplit, DetectedArrow,
+    HybridArrowDetector, HybridDetectorConfig, MultiAngleConfig, OnnxArrowDetector,
+    OnnxDetectorConfig, PredictionSet, ScorerError, ScoringConfig, ScoringMode, TargetDetectConfig,
+    TargetFaceSpec, TargetGeometryReport, DEFAULT_MIN_CONFIDENCE,
 };
 use clap::Parser;
 use image::{ImageReader, RgbImage};
 
-use cli::{Cli, Commands, OutputFormat, SplitFilter};
+use cli::{Cli, Commands, DetectorKind, OutputFormat, SplitFilter};
 use format::{
     format_batch_text, format_eval_text, format_manifest_text, format_scoring_text,
     format_target_geometry_text, summarize_manifest,
@@ -44,13 +46,16 @@ impl From<ScorerError> for CliExit {
         let code = match &err {
             ScorerError::VisionPipelineNotImplemented
             | ScorerError::TargetDetectionFailed(_)
-            | ScorerError::MultiAngleNotImplemented => 3,
+            | ScorerError::MultiAngleNotImplemented
+            | ScorerError::InferenceFailed(_) => 3,
             ScorerError::InvalidShaftDiameter(_)
             | ScorerError::InvalidTargetDiameter(_)
             | ScorerError::InvalidConfidenceThreshold(_)
             | ScorerError::InvalidObservation(_)
             | ScorerError::ManifestValidation(_)
             | ScorerError::InsufficientMultiAngleViews(_)
+            | ScorerError::InvalidModelConfig(_)
+            | ScorerError::ModelChecksumMismatch { .. }
             | ScorerError::Io(_)
             | ScorerError::Json(_)
             | ScorerError::ImageDecode(_) => 2,
@@ -74,6 +79,10 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             format,
             debug_image,
             debug_dir,
+            detector,
+            onnx_model,
+            onnx_sha256,
+            ort_dylib_path,
         } => {
             let config = ScoringConfig {
                 shaft_diameter_mm,
@@ -123,7 +132,12 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             let target_cfg = TargetDetectConfig::default();
             let arrow_cfg = ArrowDetectConfig::default();
             let multi_cfg = MultiAngleConfig::default();
-            let detector = ClassicalArrowDetector;
+            let runtime_detector = build_runtime_detector(
+                detector,
+                onnx_model.as_deref(),
+                onnx_sha256.as_deref(),
+                ort_dylib_path.as_deref(),
+            )?;
 
             if multi_angle {
                 let mut decoded = Vec::with_capacity(images.len());
@@ -142,7 +156,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                     &target_cfg,
                     &arrow_cfg,
                     &multi_cfg,
-                    &detector,
+                    &runtime_detector,
                 )?;
 
                 if let Some(debug_path) = debug_image {
@@ -190,7 +204,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                     &config,
                     &target_cfg,
                     &arrow_cfg,
-                    &detector,
+                    &runtime_detector,
                     ScoringMode::Single,
                     vec![path.display().to_string()],
                 )?;
@@ -234,8 +248,14 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                     .map(|(rgb, name)| (rgb, name.clone()))
                     .collect();
 
-                let all_artifacts =
-                    score_batch(&refs, &face, &config, &target_cfg, &arrow_cfg, &detector)?;
+                let all_artifacts = score_batch(
+                    &refs,
+                    &face,
+                    &config,
+                    &target_cfg,
+                    &arrow_cfg,
+                    &runtime_detector,
+                )?;
 
                 let mut results = Vec::with_capacity(all_artifacts.len());
                 for (idx, artifacts) in all_artifacts.into_iter().enumerate() {
@@ -363,6 +383,10 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             debug_dir,
             min_precision,
             format,
+            detector,
+            onnx_model,
+            onnx_sha256,
+            ort_dylib_path,
         } => {
             let gt = validate_manifest(&manifest)?;
             let base_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
@@ -375,13 +399,18 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             };
             base_cfg.validate()?;
 
+            let target_cfg = TargetDetectConfig::default();
+            let arrow_cfg = ArrowDetectConfig::default();
+            let runtime_detector = build_runtime_detector(
+                detector,
+                onnx_model.as_deref(),
+                onnx_sha256.as_deref(),
+                ort_dylib_path.as_deref(),
+            )?;
+
             if let Some(dir) = &debug_dir {
                 fs::create_dir_all(dir).map_err(|e| CliExit::from(ScorerError::Io(e)))?;
             }
-
-            let target_cfg = TargetDetectConfig::default();
-            let arrow_cfg = ArrowDetectConfig::default();
-            let detector = ClassicalArrowDetector;
 
             let mut results = Vec::new();
             for img_meta in &gt.images {
@@ -407,7 +436,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                     &img_cfg,
                     &target_cfg,
                     &arrow_cfg,
-                    &detector,
+                    &runtime_detector,
                     ScoringMode::Batch,
                     vec![img_meta.filename.clone()],
                 )?;
@@ -463,6 +492,70 @@ fn decode_rgb_image(path: &Path) -> Result<RgbImage, CliExit> {
         .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?
         .into_rgb8();
     Ok(rgb)
+}
+
+enum RuntimeDetector {
+    Classical(ClassicalArrowDetector),
+    Onnx(OnnxArrowDetector),
+    Hybrid(HybridArrowDetector<OnnxArrowDetector>),
+}
+
+impl ArrowDetector for RuntimeDetector {
+    fn detect_arrows(
+        &self,
+        rectified: &RgbImage,
+        geometry: &TargetGeometryReport,
+        config: &ArrowDetectConfig,
+    ) -> Result<Vec<DetectedArrow>, ScorerError> {
+        match self {
+            Self::Classical(d) => d.detect_arrows(rectified, geometry, config),
+            Self::Onnx(d) => d.detect_arrows(rectified, geometry, config),
+            Self::Hybrid(d) => d.detect_arrows(rectified, geometry, config),
+        }
+    }
+}
+
+fn build_runtime_detector(
+    kind: DetectorKind,
+    onnx_model: Option<&Path>,
+    onnx_sha256: Option<&str>,
+    ort_dylib_path: Option<&Path>,
+) -> Result<RuntimeDetector, CliExit> {
+    if kind == DetectorKind::Classical {
+        return Ok(RuntimeDetector::Classical(ClassicalArrowDetector));
+    }
+
+    let model_path = onnx_model.ok_or_else(|| CliExit {
+        code: 2,
+        message: "--onnx-model is required when --detector is onnx or hybrid".to_string(),
+    })?;
+
+    let expected_sha256 = match onnx_sha256 {
+        Some(hex) => hex.to_string(),
+        None => read_sidecar_sha256(model_path)?.ok_or_else(|| CliExit {
+            code: 2,
+            message: format!(
+                "--onnx-sha256 (or sidecar {}.sha256) is required to verify ONNX weights",
+                model_path.display()
+            ),
+        })?,
+    };
+
+    let onnx_cfg = OnnxDetectorConfig {
+        expected_sha256,
+        ort_dylib_path: ort_dylib_path.map(Path::to_path_buf),
+        ..OnnxDetectorConfig::default()
+    };
+    let onnx = OnnxArrowDetector::from_model_file(model_path, onnx_cfg)?;
+
+    match kind {
+        DetectorKind::Classical => Ok(RuntimeDetector::Classical(ClassicalArrowDetector)),
+        DetectorKind::Onnx => Ok(RuntimeDetector::Onnx(onnx)),
+        DetectorKind::Hybrid => {
+            let hybrid = HybridArrowDetector::new(onnx, HybridDetectorConfig::default())?;
+            Ok(RuntimeDetector::Hybrid(hybrid))
+        }
+    }
 }
 
 fn path_stem_or_default<'a>(path: &'a Path, fallback: &'a str) -> &'a str {

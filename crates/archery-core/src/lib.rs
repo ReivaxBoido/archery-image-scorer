@@ -5,6 +5,7 @@ pub mod error;
 pub mod eval;
 pub mod geometry;
 pub mod multi_angle;
+pub mod onnx_detect;
 pub mod overlay;
 pub mod pipeline;
 pub mod schema;
@@ -22,6 +23,11 @@ pub use geometry::{rectify_image, Homography};
 pub use multi_angle::{
     fuse_multi_angle_observations, FusedArrowDetail, MultiAngleConfig, MultiAngleFusionOutput,
     ViewArrowObservation, ViewObservationSet,
+};
+pub use onnx_detect::{
+    compute_sha256_hex, decode_onnx_detections, read_sidecar_sha256, rectified_to_nchw_rgb,
+    verify_model_sha256, HybridArrowDetector, HybridDetectorConfig, OnnxArrowDetector,
+    OnnxDetectorConfig, RawOnnxDetection, DEFAULT_ONNX_INPUT_SIZE, ONNX_DETECTION_STRIDE,
 };
 pub use overlay::{
     render_multi_angle_debug_overlay, render_rectified_target, render_scored_debug_overlay,

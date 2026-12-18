@@ -14,6 +14,8 @@ image.workspace = true
 nalgebra.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+ort.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -20,6 +20,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 nalgebra = "0.33"
 rand = "0.9"
 rand_chacha = "0.9"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+sha2 = "0.10"
 proptest = "1.5"
 assert_cmd = "2.0"
 predicates = "3.1"

@@ -37,4 +37,13 @@ pub enum ScorerError {
 
     #[error("multi-angle fusion requires at least 2 images, got {0}")]
     InsufficientMultiAngleViews(usize),
+
+    #[error("invalid model configuration: {0}")]
+    InvalidModelConfig(String),
+
+    #[error("model SHA-256 checksum mismatch: expected {expected}, actual {actual}")]
+    ModelChecksumMismatch { expected: String, actual: String },
+
+    #[error("ONNX inference failed: {0}")]
+    InferenceFailed(String),
 }

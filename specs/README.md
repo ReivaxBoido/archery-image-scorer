@@ -21,6 +21,7 @@ All production code in `archery-image-scorer` is governed by **Spec-Driven Devel
 | `002` | World Archery Target Geometry & Homography Rectification | `002-wa-target-geometry-and-rectification` | `Implemented` | [`spec.md`](./002-wa-target-geometry-and-rectification/spec.md), [`plan.md`](./002-wa-target-geometry-and-rectification/plan.md), [`tasks.md`](./002-wa-target-geometry-and-rectification/tasks.md) |
 | `003` | Arrow Detection, Scoring Pipeline & Annotated Overlays | `003-arrow-detection-and-scoring` | `Implemented` | [`spec.md`](./003-arrow-detection-and-scoring/spec.md), [`plan.md`](./003-arrow-detection-and-scoring/plan.md), [`tasks.md`](./003-arrow-detection-and-scoring/tasks.md) |
 | `004` | Multi-Angle End Fusion & CLI Polish | `004-multi-angle-fusion-and-cli` | `Implemented` | [`spec.md`](./004-multi-angle-fusion-and-cli/spec.md), [`plan.md`](./004-multi-angle-fusion-and-cli/plan.md), [`tasks.md`](./004-multi-angle-fusion-and-cli/tasks.md) |
+| `005` | CPU-Only ONNX Arrow Detector, Hybrid Fusion & Offline Training | `005-onnx-arrow-detector` | `Implemented` | [`spec.md`](./005-onnx-arrow-detector/spec.md), [`plan.md`](./005-onnx-arrow-detector/plan.md), [`tasks.md`](./005-onnx-arrow-detector/tasks.md) |
 
 ---
 

@@ -1,0 +1,15 @@
+[project]
+name = "archery-image-scorer-training"
+version = "0.1.0"
+description = "Isolated offline training, synthetic data generation, and ONNX export tools for archery-image-scorer"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-only" }
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+export = [
+    "torch>=2.2",
+    "onnx>=1.16",
+]

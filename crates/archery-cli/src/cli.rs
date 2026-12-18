@@ -14,6 +14,13 @@ pub enum SplitFilter {
     EvalHoldout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DetectorKind {
+    Classical,
+    Onnx,
+    Hybrid,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "archery-image-scorer")]
 #[command(about = "Offline, precision-first archery target face scorer")]
@@ -43,6 +50,14 @@ pub enum Commands {
         debug_image: Option<PathBuf>,
         #[arg(long)]
         debug_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = DetectorKind::Classical)]
+        detector: DetectorKind,
+        #[arg(long)]
+        onnx_model: Option<PathBuf>,
+        #[arg(long)]
+        onnx_sha256: Option<String>,
+        #[arg(long)]
+        ort_dylib_path: Option<PathBuf>,
     },
     ValidateManifest {
         manifest: PathBuf,
@@ -85,5 +100,13 @@ pub enum Commands {
         min_precision: f64,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        #[arg(long, value_enum, default_value_t = DetectorKind::Classical)]
+        detector: DetectorKind,
+        #[arg(long)]
+        onnx_model: Option<PathBuf>,
+        #[arg(long)]
+        onnx_sha256: Option<String>,
+        #[arg(long)]
+        ort_dylib_path: Option<PathBuf>,
     },
 }
