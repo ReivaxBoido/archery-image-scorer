@@ -1,0 +1,206 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use std::fs;
+use tempfile::TempDir;
+
+fn bin() -> Command {
+    Command::cargo_bin("archery-image-scorer").unwrap()
+}
+
+#[test]
+fn validate_manifest_succeeds_on_valid_and_fails_on_invalid() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("img1.jpg"), b"jpg").unwrap();
+    let manifest_path = dir.path().join("manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+  "schema_version": "1.0.0",
+  "created_date": "2026-12-18",
+  "target_face": "wa_10_ring_full",
+  "target_diameter_cm": 122,
+  "images": [
+    {
+      "filename": "img1.jpg",
+      "end_label": "end_1",
+      "chronological_order": 1,
+      "split": "dev_validation",
+      "arrow_count": 2,
+      "scores": ["X", "9"],
+      "total": 19,
+      "x_count": 1,
+      "ten_count": 1
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    bin()
+        .args([
+            "validate-manifest",
+            manifest_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"images\": 1"))
+        .stderr(predicate::str::is_empty());
+
+    let missing_path = dir.path().join("does_not_exist.json");
+    bin()
+        .args(["validate-manifest", missing_path.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::is_empty().not());
+}
+
+#[test]
+fn score_validates_args_and_exits_3_for_unimplemented_vision_pipeline() {
+    let dir = TempDir::new().unwrap();
+    let img_path = dir.path().join("target.jpg");
+    fs::write(&img_path, b"jpg").unwrap();
+
+    // Invalid shaft diameters -> exit 2
+    for bad in ["0.0", "9.4", "-1.0"] {
+        bin()
+            .args([
+                "score",
+                img_path.to_str().unwrap(),
+                "--shaft-diameter-mm",
+                bad,
+            ])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("shaft"));
+    }
+
+    // Missing image file -> exit 2
+    bin()
+        .args(["score", dir.path().join("missing.jpg").to_str().unwrap()])
+        .assert()
+        .code(2);
+
+    // Valid image path -> exit 3 (CV pipeline pending Specs 002-003)
+    bin()
+        .args(["score", img_path.to_str().unwrap()])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("Specs 002-003"));
+}
+
+#[test]
+fn eval_cli_enforces_precision_gate_and_outputs_clean_json() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("img1.jpg"), b"jpg").unwrap();
+    let manifest_path = dir.path().join("manifest.json");
+    fs::write(
+        &manifest_path,
+        r#"{
+  "schema_version": "1.0.0",
+  "created_date": "2026-12-18",
+  "target_face": "wa_10_ring_full",
+  "target_diameter_cm": 122,
+  "images": [
+    {
+      "filename": "img1.jpg",
+      "end_label": "end_1",
+      "chronological_order": 1,
+      "split": "eval_holdout",
+      "arrow_count": 2,
+      "scores": ["X", "9"],
+      "total": 19,
+      "x_count": 1,
+      "ten_count": 1
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let preds_path = dir.path().join("preds.json");
+    fs::write(
+        &preds_path,
+        r#"{
+  "results": [
+    {
+      "schema_version": "1.0.0",
+      "mode": "batch",
+      "target_face": "wa_10_ring_full",
+      "source_images": ["img1.jpg"],
+      "expected_arrows": 2,
+      "arrows": [
+        {
+          "id": 1,
+          "score": "X",
+          "points": 10,
+          "is_x": true,
+          "confidence": 0.99,
+          "target_plane_xy": [0.01, 0.01],
+          "abstain_reason": null,
+          "candidate_scores": null
+        },
+        {
+          "id": 2,
+          "score": "9",
+          "points": 9,
+          "is_x": false,
+          "confidence": 0.98,
+          "target_plane_xy": [0.15, 0.0],
+          "abstain_reason": null,
+          "candidate_scores": null
+        }
+      ],
+      "summary": {
+        "detected_count": 2,
+        "confirmed_count": 2,
+        "uncertain_count": 0,
+        "confirmed_total": 19,
+        "min_possible_total": 19,
+        "max_possible_total": 19,
+        "x_count": 1,
+        "ten_count": 1
+      },
+      "warnings": []
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    bin()
+        .args([
+            "eval",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--predictions",
+            preds_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"passed\": true"))
+        .stderr(predicate::str::is_empty());
+
+    // Wrong prediction fails precision gate with exit code 1
+    let bad_preds_path = dir.path().join("bad_preds.json");
+    let bad_json = fs::read_to_string(&preds_path)
+        .unwrap()
+        .replace("\"score\": \"9\"", "\"score\": \"8\"");
+    fs::write(&bad_preds_path, bad_json).unwrap();
+
+    bin()
+        .args([
+            "eval",
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--predictions",
+            bad_preds_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(1);
+}
