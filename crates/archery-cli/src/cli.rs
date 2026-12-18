@@ -41,6 +41,8 @@ pub enum Commands {
         format: OutputFormat,
         #[arg(long)]
         debug_image: Option<PathBuf>,
+        #[arg(long)]
+        debug_dir: Option<PathBuf>,
     },
     ValidateManifest {
         manifest: PathBuf,

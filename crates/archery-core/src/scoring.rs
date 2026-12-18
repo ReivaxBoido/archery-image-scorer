@@ -53,6 +53,47 @@ pub struct EntryPointObservation {
     pub upstream_abstain: Option<AbstainReason>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoredObservationInput {
+    pub observation: EntryPointObservation,
+    pub upstream_candidates: Option<Vec<ScoreLabel>>,
+}
+
+/// Evaluates the inner and outer ring labels spanned by the shaft radius + uncertainty band.
+pub fn evaluate_point_ring_bounds(
+    face: &TargetFaceSpec,
+    shaft_diameter_mm: f64,
+    target_plane_xy: [f64; 2],
+    radial_uncertainty_norm: f64,
+) -> Result<(ScoreLabel, ScoreLabel), ScorerError> {
+    if !shaft_diameter_mm.is_finite()
+        || shaft_diameter_mm <= 0.0
+        || shaft_diameter_mm > MAX_WA_SHAFT_DIAMETER_MM
+    {
+        return Err(ScorerError::InvalidShaftDiameter(shaft_diameter_mm));
+    }
+    let target_radius_mm = face.radius_mm();
+    if !target_radius_mm.is_finite() || target_radius_mm <= 0.0 {
+        return Err(ScorerError::InvalidTargetDiameter(face.diameter_cm));
+    }
+    if !target_plane_xy[0].is_finite() || !target_plane_xy[1].is_finite() {
+        return Err(ScorerError::InvalidObservation(
+            "target_plane_xy coordinates must be finite".to_string(),
+        ));
+    }
+    if !radial_uncertainty_norm.is_finite() || radial_uncertainty_norm < 0.0 {
+        return Err(ScorerError::InvalidObservation(format!(
+            "radial_uncertainty_norm ({radial_uncertainty_norm}) must be finite and >= 0.0"
+        )));
+    }
+
+    let r_shaft_norm = (shaft_diameter_mm / 2.0) / target_radius_mm;
+    let r_center = target_plane_xy[0].hypot(target_plane_xy[1]);
+    let r_min = (r_center - r_shaft_norm - radial_uncertainty_norm).max(0.0);
+    let r_max = (r_center - r_shaft_norm + radial_uncertainty_norm).max(0.0);
+    Ok((face.ring_for_radius(r_min), face.ring_for_radius(r_max)))
+}
+
 /// Evaluates localized target-plane entry points using World Archery line-cutter geometry
 /// and precision-first `?` abstention rules.
 pub fn score_observations(
@@ -61,6 +102,26 @@ pub fn score_observations(
     mode: ScoringMode,
     source_images: Vec<String>,
     observations: &[EntryPointObservation],
+) -> Result<ScoringResult, ScorerError> {
+    let inputs: Vec<ScoredObservationInput> = observations
+        .iter()
+        .cloned()
+        .map(|observation| ScoredObservationInput {
+            observation,
+            upstream_candidates: None,
+        })
+        .collect();
+    score_observation_inputs(face, config, mode, source_images, &inputs)
+}
+
+/// Evaluates localized target-plane entry points while preserving optional upstream candidate scores
+/// for uncertain (`?`) observations (e.g., `multi_angle_conflict`).
+pub fn score_observation_inputs(
+    face: &TargetFaceSpec,
+    config: &ScoringConfig,
+    mode: ScoringMode,
+    source_images: Vec<String>,
+    inputs: &[ScoredObservationInput],
 ) -> Result<ScoringResult, ScorerError> {
     config.validate()?;
 
@@ -73,20 +134,21 @@ pub fn score_observations(
     let mut arrows = Vec::with_capacity(
         config
             .expected_arrows
-            .map_or(observations.len(), |n| n.max(observations.len())),
+            .map_or(inputs.len(), |n| n.max(inputs.len())),
     );
 
-    for obs in observations {
-        validate_observation(obs)?;
+    for input in inputs {
+        validate_observation(&input.observation)?;
         arrows.push(evaluate_single_observation(
             face,
             config.min_confidence,
             r_shaft_norm,
-            obs,
+            &input.observation,
+            input.upstream_candidates.as_deref(),
         ));
     }
 
-    let detected_count = observations.len();
+    let detected_count = inputs.len();
     let mut warnings = Vec::new();
 
     if let Some(expected) = config.expected_arrows {
@@ -156,6 +218,7 @@ fn evaluate_single_observation(
     min_confidence: f64,
     r_shaft_norm: f64,
     obs: &EntryPointObservation,
+    upstream_candidates: Option<&[ScoreLabel]>,
 ) -> ArrowResult {
     if let Some(reason) = obs.upstream_abstain {
         return ArrowResult {
@@ -166,7 +229,7 @@ fn evaluate_single_observation(
             confidence: obs.confidence,
             target_plane_xy: Some(obs.target_plane_xy),
             abstain_reason: Some(reason),
-            candidate_scores: None,
+            candidate_scores: upstream_candidates.map(<[ScoreLabel]>::to_vec),
         };
     }
 

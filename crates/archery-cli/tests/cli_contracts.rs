@@ -87,7 +87,21 @@ fn score_validates_args_supports_single_and_batch_and_guards_multi_angle() {
         .assert()
         .code(2);
 
-    // --multi-angle -> exit 3 (scheduled for Spec 004)
+    // --multi-angle with single image -> exit 2
+    bin()
+        .args(["score", "--multi-angle", blank_path.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("at least 2"));
+
+    // Blank image -> TargetDetectionFailed (exit 3)
+    bin()
+        .args(["score", blank_path.to_str().unwrap()])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("target detection failed"));
+
+    // --multi-angle with blank images -> TargetDetectionFailed (exit 3)
     bin()
         .args([
             "score",
@@ -95,13 +109,6 @@ fn score_validates_args_supports_single_and_batch_and_guards_multi_angle() {
             blank_path.to_str().unwrap(),
             blank_path.to_str().unwrap(),
         ])
-        .assert()
-        .code(3)
-        .stderr(predicate::str::contains("Spec 004"));
-
-    // Blank image -> TargetDetectionFailed (exit 3)
-    bin()
-        .args(["score", blank_path.to_str().unwrap()])
         .assert()
         .code(3)
         .stderr(predicate::str::contains("target detection failed"));
@@ -127,6 +134,173 @@ fn score_validates_args_supports_single_and_batch_and_guards_multi_angle() {
         .stderr(predicate::str::is_empty());
 
     assert!(debug_path.is_file());
+
+    // Batch mode with --debug-image -> exit 2
+    bin()
+        .args([
+            "score",
+            target_path.to_str().unwrap(),
+            target_path.to_str().unwrap(),
+            "--debug-image",
+            debug_path.to_str().unwrap(),
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--debug-image"));
+
+    // Batch mode with --debug-dir -> exit 0 + Batch Summary (text) + PredictionSet (json)
+    let batch_dir = dir.path().join("batch_overlays");
+    bin()
+        .args([
+            "score",
+            target_path.to_str().unwrap(),
+            target_path.to_str().unwrap(),
+            "--debug-dir",
+            batch_dir.to_str().unwrap(),
+            "--format",
+            "text",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Batch Summary"))
+        .stderr(predicate::str::is_empty());
+
+    assert!(batch_dir.join("01_scored_target_scored.png").is_file());
+    assert!(batch_dir.join("02_scored_target_scored.png").is_file());
+
+    bin()
+        .args([
+            "score",
+            target_path.to_str().unwrap(),
+            target_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"results\""))
+        .stderr(predicate::str::is_empty());
+
+    // Multi-angle mode on two synthetic 3D parallax views -> exit 0 + JSON + overlays
+    let left_path = dir.path().join("view_left.png");
+    let right_path = dir.path().join("view_right.png");
+    save_synth_3d_parallax_view(&left_path, [-0.75, -0.25, 2.8]);
+    save_synth_3d_parallax_view(&right_path, [0.75, -0.25, 2.8]);
+    let ma_debug_img = dir.path().join("ma_fused.png");
+    let ma_debug_dir = dir.path().join("ma_overlays");
+
+    bin()
+        .args([
+            "score",
+            "--multi-angle",
+            left_path.to_str().unwrap(),
+            right_path.to_str().unwrap(),
+            "--debug-image",
+            ma_debug_img.to_str().unwrap(),
+            "--debug-dir",
+            ma_debug_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"mode\": \"multi_angle\""))
+        .stdout(predicate::str::contains("\"score\": \"9\""))
+        .stderr(predicate::str::is_empty());
+
+    assert!(ma_debug_img.is_file());
+    assert!(ma_debug_dir.join("multi_angle_fused.png").is_file());
+    assert!(ma_debug_dir.join("01_view_left_scored.png").is_file());
+    assert!(ma_debug_dir.join("02_view_right_scored.png").is_file());
+}
+
+fn save_synth_3d_parallax_view(path: &std::path::Path, cam_pos: [f64; 3]) {
+    let w = 720u32;
+    let h = 960u32;
+    let focal = 840.0;
+    let cx = 360.0;
+    let cy = 480.0;
+
+    let norm = |v: [f64; 3]| -> [f64; 3] {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+
+    let forward = norm([-cam_pos[0], -cam_pos[1], -cam_pos[2]]);
+    let right = norm(cross(forward, [0.0, 1.0, 0.0]));
+    let down = cross(right, forward);
+
+    let project = |p: [f64; 3]| -> [f64; 2] {
+        let rel = [p[0] - cam_pos[0], p[1] - cam_pos[1], p[2] - cam_pos[2]];
+        let xc = dot(rel, right);
+        let yc = dot(rel, down);
+        let zc = dot(rel, forward);
+        [cx + focal * (xc / zc), cy + focal * (yc / zc)]
+    };
+
+    let e_uv = project([0.16, 0.02, 0.0]);
+    let t_uv = project([0.22, -0.18, 0.38]);
+    let dx = t_uv[0] - e_uv[0];
+    let dy = t_uv[1] - e_uv[1];
+    let len2 = dx * dx + dy * dy;
+
+    let mut img = RgbImage::from_pixel(w, h, Rgb([110, 125, 110]));
+    for v in 0..h {
+        for u in 0..w {
+            let uf = u as f64;
+            let vf = v as f64;
+            let rx = (uf - cx) / focal;
+            let ry = (vf - cy) / focal;
+            let ray = [
+                right[0] * rx + down[0] * ry + forward[0],
+                right[1] * rx + down[1] * ry + forward[1],
+                right[2] * rx + down[2] * ry + forward[2],
+            ];
+            let s = -cam_pos[2] / ray[2];
+            let x = cam_pos[0] + s * ray[0];
+            let y = cam_pos[1] + s * ray[1];
+
+            let mut rgb = if x.abs() <= 1.15 && y.abs() <= 1.15 {
+                let r = x.hypot(y);
+                if r <= 0.20 {
+                    [240, 210, 25]
+                } else if r <= 0.40 {
+                    [205, 35, 35]
+                } else if r <= 0.60 {
+                    [30, 145, 215]
+                } else if r <= 0.80 {
+                    [28, 28, 32]
+                } else if r <= 1.00 {
+                    [235, 235, 238]
+                } else {
+                    [215, 218, 222]
+                }
+            } else {
+                [110, 125, 110]
+            };
+
+            let t = (((uf - e_uv[0]) * dx + (vf - e_uv[1]) * dy) / len2).clamp(0.0, 1.0);
+            let d = (uf - (e_uv[0] + t * dx)).hypot(vf - (e_uv[1] + t * dy));
+            if d <= 2.8 {
+                rgb = [22, 22, 25];
+            } else if (0.72..=0.93).contains(&t) && d <= 8.2 {
+                rgb = [242, 242, 245];
+            }
+            if (uf - t_uv[0]).hypot(vf - t_uv[1]) <= 6.2 {
+                rgb = [250, 95, 20];
+            }
+            img.put_pixel(u, v, Rgb(rgb));
+        }
+    }
+    img.save(path).unwrap();
 }
 
 #[test]

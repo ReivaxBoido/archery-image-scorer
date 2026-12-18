@@ -8,18 +8,19 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use archery_core::{
-    detect_target_geometry, evaluate_predictions, render_rectified_target,
-    render_scored_debug_overlay, render_target_debug_overlay, score_image, validate_manifest,
-    ArrowDetectConfig, ClassicalArrowDetector, DatasetSplit, PredictionSet, ScorerError,
-    ScoringConfig, ScoringMode, TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
+    detect_target_geometry, evaluate_predictions, render_multi_angle_debug_overlay,
+    render_rectified_target, render_scored_debug_overlay, render_target_debug_overlay, score_batch,
+    score_image, score_multi_angle, validate_manifest, ArrowDetectConfig, ClassicalArrowDetector,
+    DatasetSplit, MultiAngleConfig, PredictionSet, ScorerError, ScoringConfig, ScoringMode,
+    TargetDetectConfig, TargetFaceSpec, DEFAULT_MIN_CONFIDENCE,
 };
 use clap::Parser;
 use image::{ImageReader, RgbImage};
 
 use cli::{Cli, Commands, OutputFormat, SplitFilter};
 use format::{
-    format_eval_text, format_manifest_text, format_scoring_text, format_target_geometry_text,
-    summarize_manifest,
+    format_batch_text, format_eval_text, format_manifest_text, format_scoring_text,
+    format_target_geometry_text, summarize_manifest,
 };
 
 fn main() -> ExitCode {
@@ -49,6 +50,7 @@ impl From<ScorerError> for CliExit {
             | ScorerError::InvalidConfidenceThreshold(_)
             | ScorerError::InvalidObservation(_)
             | ScorerError::ManifestValidation(_)
+            | ScorerError::InsufficientMultiAngleViews(_)
             | ScorerError::Io(_)
             | ScorerError::Json(_)
             | ScorerError::ImageDecode(_) => 2,
@@ -71,6 +73,7 @@ fn run(cli: Cli) -> Result<(), CliExit> {
             target_diameter_cm,
             format,
             debug_image,
+            debug_dir,
         } => {
             let config = ScoringConfig {
                 shaft_diameter_mm,
@@ -90,24 +93,23 @@ fn run(cli: Cli) -> Result<(), CliExit> {
 
             let face = TargetFaceSpec::wa_10_ring_full(target_diameter_cm)?;
 
-            if multi_angle {
-                if images.len() < 2 {
-                    return Err(CliExit {
-                        code: 2,
-                        message: "--multi-angle requires at least 2 input images".to_string(),
-                    });
-                }
-                return Err(ScorerError::MultiAngleNotImplemented.into());
+            if multi_angle && images.len() < 2 {
+                return Err(ScorerError::InsufficientMultiAngleViews(images.len()).into());
             }
 
-            if debug_image.is_some() && images.len() > 1 {
+            if debug_image.is_some() && !multi_angle && images.len() > 1 {
                 return Err(CliExit {
                     code: 2,
-                    message: "--debug-image is only supported for single-image scoring".to_string(),
+                    message:
+                        "--debug-image is only supported for single-image or --multi-angle scoring"
+                            .to_string(),
                 });
             }
 
             validate_output_parent(debug_image.as_deref())?;
+            if let Some(dir) = &debug_dir {
+                fs::create_dir_all(dir).map_err(|e| CliExit::from(ScorerError::Io(e)))?;
+            }
 
             for img in &images {
                 if !img.is_file() {
@@ -120,9 +122,66 @@ fn run(cli: Cli) -> Result<(), CliExit> {
 
             let target_cfg = TargetDetectConfig::default();
             let arrow_cfg = ArrowDetectConfig::default();
+            let multi_cfg = MultiAngleConfig::default();
             let detector = ClassicalArrowDetector;
 
-            if images.len() == 1 {
+            if multi_angle {
+                let mut decoded = Vec::with_capacity(images.len());
+                for path in &images {
+                    decoded.push((decode_rgb_image(path)?, path.display().to_string()));
+                }
+                let view_refs: Vec<(&RgbImage, String)> = decoded
+                    .iter()
+                    .map(|(rgb, name)| (rgb, name.clone()))
+                    .collect();
+
+                let artifacts = score_multi_angle(
+                    &view_refs,
+                    &face,
+                    &config,
+                    &target_cfg,
+                    &arrow_cfg,
+                    &multi_cfg,
+                    &detector,
+                )?;
+
+                if let Some(debug_path) = debug_image {
+                    let overlay = render_multi_angle_debug_overlay(&artifacts, &face);
+                    overlay
+                        .save(&debug_path)
+                        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                }
+
+                if let Some(dir) = &debug_dir {
+                    let fused_path = dir.join("multi_angle_fused.png");
+                    let overlay = render_multi_angle_debug_overlay(&artifacts, &face);
+                    overlay
+                        .save(&fused_path)
+                        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                    for (idx, view) in artifacts.views.iter().enumerate() {
+                        let stem = path_stem_or_default(&images[idx], "view");
+                        let view_path = dir.join(format!("{:02}_{stem}_scored.png", idx + 1));
+                        let v_overlay = render_scored_debug_overlay(view, &face);
+                        v_overlay
+                            .save(&view_path)
+                            .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                    }
+                }
+
+                for w in &artifacts.result.warnings {
+                    eprintln!("warning: {w}");
+                }
+
+                match format {
+                    OutputFormat::Text => print!("{}", format_scoring_text(&artifacts.result)),
+                    OutputFormat::Json => {
+                        let json = serde_json::to_string_pretty(&artifacts.result)
+                            .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
+                        println!("{json}");
+                    }
+                }
+                Ok(())
+            } else if images.len() == 1 {
                 let path = &images[0];
                 let rgb = decode_rgb_image(path)?;
                 let artifacts = score_image(
@@ -143,6 +202,15 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                         .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
                 }
 
+                if let Some(dir) = &debug_dir {
+                    let stem = path_stem_or_default(path, "image");
+                    let out_path = dir.join(format!("01_{stem}_scored.png"));
+                    let overlay = render_scored_debug_overlay(&artifacts, &face);
+                    overlay
+                        .save(&out_path)
+                        .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                }
+
                 for w in &artifacts.result.warnings {
                     eprintln!("warning: {w}");
                 }
@@ -157,34 +225,36 @@ fn run(cli: Cli) -> Result<(), CliExit> {
                 }
                 Ok(())
             } else {
-                let mut results = Vec::with_capacity(images.len());
+                let mut decoded = Vec::with_capacity(images.len());
                 for path in &images {
-                    let rgb = decode_rgb_image(path)?;
-                    let artifacts = score_image(
-                        &rgb,
-                        &face,
-                        &config,
-                        &target_cfg,
-                        &arrow_cfg,
-                        &detector,
-                        ScoringMode::Batch,
-                        vec![path.display().to_string()],
-                    )?;
+                    decoded.push((decode_rgb_image(path)?, path.display().to_string()));
+                }
+                let refs: Vec<(&RgbImage, String)> = decoded
+                    .iter()
+                    .map(|(rgb, name)| (rgb, name.clone()))
+                    .collect();
+
+                let all_artifacts =
+                    score_batch(&refs, &face, &config, &target_cfg, &arrow_cfg, &detector)?;
+
+                let mut results = Vec::with_capacity(all_artifacts.len());
+                for (idx, artifacts) in all_artifacts.into_iter().enumerate() {
+                    if let Some(dir) = &debug_dir {
+                        let stem = path_stem_or_default(&images[idx], "image");
+                        let out_path = dir.join(format!("{:02}_{stem}_scored.png", idx + 1));
+                        let overlay = render_scored_debug_overlay(&artifacts, &face);
+                        overlay
+                            .save(&out_path)
+                            .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?;
+                    }
                     for w in &artifacts.result.warnings {
-                        eprintln!("warning ({}): {w}", path.display());
+                        eprintln!("warning ({}): {w}", images[idx].display());
                     }
                     results.push(artifacts.result);
                 }
 
                 match format {
-                    OutputFormat::Text => {
-                        for res in &results {
-                            if let Some(src) = res.source_images.first() {
-                                println!("=== {src} ===");
-                            }
-                            print!("{}", format_scoring_text(res));
-                        }
-                    }
+                    OutputFormat::Text => print!("{}", format_batch_text(&results)),
                     OutputFormat::Json => {
                         let json = serde_json::to_string_pretty(&PredictionSet { results })
                             .map_err(|e| CliExit::from(ScorerError::Json(e)))?;
@@ -393,6 +463,12 @@ fn decode_rgb_image(path: &Path) -> Result<RgbImage, CliExit> {
         .map_err(|e| CliExit::from(ScorerError::ImageDecode(e.to_string())))?
         .into_rgb8();
     Ok(rgb)
+}
+
+fn path_stem_or_default<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback)
 }
 
 fn validate_output_parent(path: Option<&Path>) -> Result<(), CliExit> {

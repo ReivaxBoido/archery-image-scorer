@@ -95,25 +95,45 @@ fn append_split(out: &mut String, name: &str, m: &SplitMetrics) {
     }
 }
 
-#[allow(dead_code)]
 pub fn format_scoring_text(result: &ScoringResult) -> String {
     let mut out = String::new();
+    let mode_str = match result.mode {
+        archery_core::ScoringMode::Single => "single",
+        archery_core::ScoringMode::Batch => "batch",
+        archery_core::ScoringMode::MultiAngle => "multi_angle",
+    };
     let _ = writeln!(
         out,
-        "Target ({:?}): {} confirmed, {} uncertain ('?')",
-        result.target_face, result.summary.confirmed_count, result.summary.uncertain_count
+        "Target ({:?}, mode={}): {} confirmed, {} uncertain ('?')",
+        result.target_face,
+        mode_str,
+        result.summary.confirmed_count,
+        result.summary.uncertain_count
     );
+    if !result.source_images.is_empty() {
+        let _ = writeln!(out, "  sources: {}", result.source_images.join(", "));
+    }
     for arrow in &result.arrows {
+        let coords = match arrow.target_plane_xy {
+            Some([x, y]) => format!("xy=({x:.4}, {y:.4})"),
+            None => "xy=(n/a)".to_string(),
+        };
         let reason = arrow
             .abstain_reason
             .map_or(String::new(), |r| format!(" [{}]", r.as_str()));
+        let candidates = arrow.candidate_scores.as_ref().map_or(String::new(), |cs| {
+            let list: Vec<&str> = cs.iter().map(|c| c.as_str()).collect();
+            format!(" candidates=[{}]", list.join(", "))
+        });
         let _ = writeln!(
             out,
-            "  #{}: {} (conf={:.2}){}",
+            "  #{}: {} (conf={:.2}, {}){}{}",
             arrow.id,
             arrow.score.as_str(),
             arrow.confidence,
-            reason
+            coords,
+            reason,
+            candidates
         );
     }
     if result.summary.uncertain_count > 0 {
@@ -133,6 +153,48 @@ pub fn format_scoring_text(result: &ScoringResult) -> String {
             result.summary.confirmed_total, result.summary.x_count, result.summary.ten_count
         );
     }
+    for w in &result.warnings {
+        let _ = writeln!(out, "  warning: {w}");
+    }
+    out
+}
+
+pub fn format_batch_text(results: &[ScoringResult]) -> String {
+    let mut out = String::new();
+    let mut total_confirmed = 0usize;
+    let mut total_uncertain = 0usize;
+    let mut sum_confirmed = 0u32;
+    let mut sum_min = 0u32;
+    let mut sum_max = 0u32;
+    let mut sum_x = 0usize;
+    let mut sum_ten = 0usize;
+
+    for res in results {
+        if let Some(src) = res.source_images.first() {
+            let _ = writeln!(out, "=== {src} ===");
+        }
+        out.push_str(&format_scoring_text(res));
+        total_confirmed += res.summary.confirmed_count;
+        total_uncertain += res.summary.uncertain_count;
+        sum_confirmed += res.summary.confirmed_total;
+        sum_min += res.summary.min_possible_total;
+        sum_max += res.summary.max_possible_total;
+        sum_x += res.summary.x_count;
+        sum_ten += res.summary.ten_count;
+    }
+
+    let _ = writeln!(
+        out,
+        "Batch Summary: {} targets, {} confirmed, {} uncertain ('?'), Total: {} (possible range: {}-{}), {} X, {} 10s",
+        results.len(),
+        total_confirmed,
+        total_uncertain,
+        sum_confirmed,
+        sum_min,
+        sum_max,
+        sum_x,
+        sum_ten
+    );
     out
 }
 
@@ -189,5 +251,45 @@ mod tests {
         assert!(txt.contains("?"));
         assert!(txt.contains("ambiguous_line_cutter"));
         assert!(txt.contains("9-10"));
+    }
+
+    #[test]
+    fn format_scoring_and_batch_text_cover_multi_angle_and_aggregate() {
+        let face = TargetFaceSpec::wa_10_ring_full(122.0).unwrap();
+        let cfg = ScoringConfig::default();
+        let r1 = score_observations(
+            &face,
+            &cfg,
+            ScoringMode::MultiAngle,
+            vec!["v1.jpg".into(), "v2.jpg".into()],
+            &[EntryPointObservation {
+                target_plane_xy: [0.15, 0.0],
+                radial_uncertainty_norm: 0.004,
+                confidence: 0.99,
+                upstream_abstain: None,
+            }],
+        )
+        .unwrap();
+        let ma_txt = format_scoring_text(&r1);
+        assert!(ma_txt.contains("mode=multi_angle"));
+        assert!(ma_txt.contains("v1.jpg, v2.jpg"));
+        assert!(ma_txt.contains("xy=(0.1500, 0.0000)"));
+
+        let r2 = score_observations(
+            &face,
+            &cfg,
+            ScoringMode::Batch,
+            vec!["b.jpg".into()],
+            &[EntryPointObservation {
+                target_plane_xy: [0.02, 0.0],
+                radial_uncertainty_norm: 0.004,
+                confidence: 0.99,
+                upstream_abstain: None,
+            }],
+        )
+        .unwrap();
+        let batch_txt = format_batch_text(&[r1, r2]);
+        assert!(batch_txt.contains("Batch Summary: 2 targets"));
+        assert!(batch_txt.contains("Total: 19"));
     }
 }

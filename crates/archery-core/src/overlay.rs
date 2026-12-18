@@ -1,7 +1,7 @@
 use image::{Rgb, RgbImage};
 
 use crate::geometry::{rectify_image, Homography};
-use crate::pipeline::ScoredImageArtifacts;
+use crate::pipeline::{MultiAngleArtifacts, ScoredImageArtifacts};
 use crate::schema::ScoreLabel;
 use crate::target_detect::{CANONICAL_RECTIFIED_SIZE, CANONICAL_RING1_RADIUS_PX};
 use crate::target_face::TargetFaceSpec;
@@ -86,8 +86,89 @@ pub fn render_scored_debug_overlay(
         );
     }
 
+    draw_scored_arrows_and_header(&mut canvas, &artifacts.result, "TOT");
+
+    canvas
+}
+
+/// Renders a multi-angle composited debug overlay combining valid view pixels, per-view shaft rays,
+/// fused entry-point reticles, `#id:score` labels, and a `MA TOT` summary badge.
+pub fn render_multi_angle_debug_overlay(
+    artifacts: &MultiAngleArtifacts,
+    face: &TargetFaceSpec,
+) -> RgbImage {
+    let size = CANONICAL_RECTIFIED_SIZE;
+    let mut canvas = RgbImage::from_pixel(size, size, Rgb([32, 32, 32]));
+
+    // Composite non-OOB (!= [32, 32, 32]) pixels across views
+    if !artifacts.views.is_empty() {
+        for y in 0..size {
+            for x in 0..size {
+                let mut r_sum = 0u32;
+                let mut g_sum = 0u32;
+                let mut b_sum = 0u32;
+                let mut count = 0u32;
+                for view in &artifacts.views {
+                    let px = view.rectified.get_pixel(x, y).0;
+                    if px != [32, 32, 32] {
+                        r_sum += u32::from(px[0]);
+                        g_sum += u32::from(px[1]);
+                        b_sum += u32::from(px[2]);
+                        count += 1;
+                    }
+                }
+                if let (Some(r), Some(g), Some(b)) = (
+                    r_sum.checked_div(count),
+                    g_sum.checked_div(count),
+                    b_sum.checked_div(count),
+                ) {
+                    canvas.put_pixel(x, y, Rgb([r as u8, g as u8, b as u8]));
+                }
+            }
+        }
+    }
+
+    draw_canonical_rings(&mut canvas, face);
+
+    let view_palette = [
+        Rgb([0, 220, 255]),
+        Rgb([255, 90, 220]),
+        Rgb([90, 180, 255]),
+        Rgb([255, 200, 70]),
+    ];
+    for (idx, view) in artifacts.views.iter().enumerate() {
+        let color = view_palette[idx % view_palette.len()];
+        for det in &view.detected_arrows {
+            draw_line(
+                &mut canvas,
+                det.entry_px_rectified[0],
+                det.entry_px_rectified[1],
+                det.tail_px_rectified[0],
+                det.tail_px_rectified[1],
+                color,
+            );
+            draw_crosshair(
+                &mut canvas,
+                det.tail_px_rectified[0],
+                det.tail_px_rectified[1],
+                4,
+                color,
+            );
+        }
+    }
+
+    draw_scored_arrows_and_header(&mut canvas, &artifacts.result, "MA TOT");
+
+    canvas
+}
+
+fn draw_scored_arrows_and_header(
+    canvas: &mut RgbImage,
+    result: &crate::schema::ScoringResult,
+    prefix: &str,
+) {
     let center = f64::from(CANONICAL_RECTIFIED_SIZE) / 2.0;
-    for arrow in &artifacts.result.arrows {
+    for arrow in &result.arrows {
         let Some([nx, ny]) = arrow.target_plane_xy else {
             continue;
         };
@@ -96,43 +177,38 @@ pub fn render_scored_debug_overlay(
         let is_uncertain = arrow.score == ScoreLabel::Uncertain;
 
         let badge_color = if is_uncertain {
-            Rgb([255, 175, 0]) // High-visibility amber for '?'
+            Rgb([255, 175, 0])
         } else {
-            Rgb([60, 255, 90]) // Crisp lime for confirmed calls
+            Rgb([60, 255, 90])
         };
 
-        draw_canonical_circle(&mut canvas, px, py, 6.0, badge_color);
+        draw_canonical_circle(canvas, px, py, 6.0, badge_color);
         if is_uncertain {
-            draw_canonical_circle(&mut canvas, px, py, 9.0, Rgb([255, 45, 45]));
+            draw_canonical_circle(canvas, px, py, 9.0, Rgb([255, 45, 45]));
         }
-        draw_crosshair(&mut canvas, px, py, 5, badge_color);
+        draw_crosshair(canvas, px, py, 5, badge_color);
 
         let label = format!("#{}:{}", arrow.id, arrow.score.as_str());
         let lx = (px as i32 + 10).clamp(4, CANONICAL_RECTIFIED_SIZE as i32 - 80);
         let ly = (py as i32 - 14).clamp(4, CANONICAL_RECTIFIED_SIZE as i32 - 20);
-        draw_text_badge(&mut canvas, lx, ly, &label, badge_color);
+        draw_text_badge(canvas, lx, ly, &label, badge_color);
     }
 
-    // Summary header badge in top-left corner
-    let summary_text = if artifacts.result.summary.uncertain_count > 0 {
+    let summary_text = if result.summary.uncertain_count > 0 {
         format!(
-            "TOT {} ({}-{}) ?:{}",
-            artifacts.result.summary.confirmed_total,
-            artifacts.result.summary.min_possible_total,
-            artifacts.result.summary.max_possible_total,
-            artifacts.result.summary.uncertain_count
+            "{prefix} {} ({}-{}) ?:{}",
+            result.summary.confirmed_total,
+            result.summary.min_possible_total,
+            result.summary.max_possible_total,
+            result.summary.uncertain_count
         )
     } else {
         format!(
-            "TOT {} X:{} 10:{}",
-            artifacts.result.summary.confirmed_total,
-            artifacts.result.summary.x_count,
-            artifacts.result.summary.ten_count
+            "{prefix} {} X:{} 10:{}",
+            result.summary.confirmed_total, result.summary.x_count, result.summary.ten_count
         )
     };
-    draw_text_badge(&mut canvas, 12, 12, &summary_text, Rgb([255, 255, 255]));
-
-    canvas
+    draw_text_badge(canvas, 12, 12, &summary_text, Rgb([255, 255, 255]));
 }
 
 fn draw_canonical_rings(canvas: &mut RgbImage, face: &TargetFaceSpec) {
@@ -204,6 +280,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' | 'a' => [0x04, 0x0A, 0x11, 0x11, 0x1F, 0x11, 0x11],
         'X' | 'x' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'M' | 'm' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
         'T' | 't' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],

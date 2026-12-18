@@ -34,4 +34,7 @@ pub enum ScorerError {
 
     #[error("multi-angle fusion is not yet implemented (scheduled for Spec 004)")]
     MultiAngleNotImplemented,
+
+    #[error("multi-angle fusion requires at least 2 images, got {0}")]
+    InsufficientMultiAngleViews(usize),
 }
