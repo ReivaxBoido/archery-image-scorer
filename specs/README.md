@@ -17,7 +17,7 @@ All production code in `archery-image-scorer` is governed by **Spec-Driven Devel
 
 | ID | Feature | Branch | Status | Links |
 | :--- | :--- | :--- | :--- | :--- |
-| — | *No active feature specs yet* | — | — | See suggested starter roadmap below |
+| `001` | Workspace, Core Scoring Engine, and Golden Dataset Harness | `001-workspace-and-golden-dataset` | `Implemented` | [`spec.md`](./001-workspace-and-golden-dataset/spec.md), [`plan.md`](./001-workspace-and-golden-dataset/plan.md), [`tasks.md`](./001-workspace-and-golden-dataset/tasks.md) |
 
 ---
 
